@@ -44,7 +44,7 @@ import java.lang.reflect.Modifier
 internal object TimelineLiveBadge {
 
     private const val TAG = "LivePhotoUnlock"
-    private const val CLS_LINE_MGR = "com.tencent.mm.plugin.sns.ui.vo"
+    internal const val DEFAULT_LINE_MGR = "com.tencent.mm.plugin.sns.ui.vo"
     private const val CLS_TAG_CONTAINER = "com.tencent.mm.plugin.sns.ui.MaskImageWithLivePhotoTagView"
     private const val CLS_CHAT_IMG_VIEW = "com.tencent.mm.ui.chatting.viewitems.mvvmview.ChattingImgMvvmView"
     private const val CLS_HIST_IMG_HELPER = "o61.mb"
@@ -71,8 +71,15 @@ internal object TimelineLiveBadge {
     @Volatile private var msgContentGetter: Method? = null
     @Volatile private var msgContentField: Field? = null
 
-    fun registerHooks(module: XposedModule, loader: ClassLoader): String {
-        val snsCount = hookSnsTimelineBadge(module, loader)
+    fun registerHooks(
+        module: XposedModule,
+        loader: ClassLoader,
+        snsLineMgrClass: String = DEFAULT_LINE_MGR
+    ): String {
+        if (!ModulePrefs.enableLiveBadge) {
+            return "timelineBadge=disabled, chatBadge=disabled, histBadge=disabled"
+        }
+        val snsCount = hookSnsTimelineBadge(module, loader, snsLineMgrClass)
         val chatOk = hookChatImgBadge(module, loader)
         val histOk = hookHistoryGridBadge(module, loader)
         return "timelineBadge=${snsCount > 0 && snsLiveField != null}(n=$snsCount), chatBadge=$chatOk, histBadge=$histOk"
@@ -80,20 +87,20 @@ internal object TimelineLiveBadge {
 
     // ==================== 1. 朋友圈时间线缩略图角标 ====================
 
-    private fun hookSnsTimelineBadge(module: XposedModule, loader: ClassLoader): Int {
+    private fun hookSnsTimelineBadge(module: XposedModule, loader: ClassLoader, lineMgrClass: String): Int {
         return runCatching {
-            val mgr = Class.forName(CLS_LINE_MGR, false, loader)
+            val mgr = Class.forName(lineMgrClass, false, loader)
             val container = Class.forName(CLS_TAG_CONTAINER, false, loader)
             snsGetTagMethod = container.getDeclaredMethod("getLivePhotoTagView").apply { isAccessible = true }
             var hookedCount = 0
 
             for (m in mgr.declaredMethods) {
                 val p = m.parameterTypes
-                val isE = m.name == "e" && p.size == 12 && View::class.java.isAssignableFrom(p[11])
+                val isE = p.size == 12 && View::class.java.isAssignableFrom(p[11])
                 // QFadeImageView 继承自 QImageView(View)，不是 android.widget.ImageView
-                val isG = m.name == "g" && p.size == 6 &&
+                val isG = p.size == 6 &&
                     p[0] == String::class.java && View::class.java.isAssignableFrom(p[2])
-                val isH = m.name == "h" && p.size == 6 &&
+                val isH = p.size == 6 &&
                     p[1] == SparseArray::class.java && p[2] == SparseArray::class.java
 
                 if (!isE && !isG && !isH) continue

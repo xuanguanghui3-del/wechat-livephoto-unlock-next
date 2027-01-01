@@ -7,3 +7,4 @@ android-application = { id = "com.android.application", version.ref = "agp" }
 
 [libraries]
 libxposed-api = { group = "io.github.libxposed", name = "api", version.ref = "libxposed-api" }
+libxposed-service = { group = "io.github.libxposed", name = "service", version = "101.0.0" }

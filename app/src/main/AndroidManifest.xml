@@ -3,6 +3,17 @@
 
     <application
         android:label="LivePhotoUnlock"
-        android:description="@string/module_description" />
+        android:description="@string/module_description">
+        <activity
+            android:name="me.livephoto.assist.SettingsActivity"
+            android:exported="true"
+            android:label="LivePhotoUnlock Next"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
+            </intent-filter>
+        </activity>
+    </application>
 
 </manifest>

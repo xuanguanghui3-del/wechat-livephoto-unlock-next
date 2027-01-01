@@ -125,6 +125,27 @@ class Probe8081Test {
         }
     }
 
+    @Test
+    fun probeUiAndAutoPlayClassesOn8081Dexes() {
+        val dexDir = File("/tmp/wx/dex")
+        if (!dexDir.isDirectory) return
+        var snsLineMgr: String? = null
+        val liveLayers = LinkedHashSet<String>()
+        var pickerLayer: String? = null
+        dexDir.listFiles { _, name -> name.startsWith("classes") && name.endsWith(".dex") }
+            ?.sortedBy { it.name }
+            ?.forEach { f ->
+                val bytes = f.readBytes()
+                if (snsLineMgr == null) snsLineMgr = DexProbe.findSnsLineMgrInDex(bytes)
+                if (liveLayers.size < 2) liveLayers.addAll(DexProbe.findLiveLayersInDex(bytes))
+                if (pickerLayer == null) pickerLayer = DexProbe.findPickerPreviewLayerInDex(bytes)
+            }
+        assertEquals("com.tencent.mm.plugin.sns.ui.vo", snsLineMgr)
+        assertTrue("Expected aw5.m0 in $liveLayers", liveLayers.contains("aw5.m0"))
+        assertTrue("Expected sq5.e2 in $liveLayers", liveLayers.contains("sq5.e2"))
+        assertEquals("v14.y", pickerLayer)
+    }
+
     private fun buildJpeg(xmp: ByteArray, trailer: ByteArray): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE1.toByte()))

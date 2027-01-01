@@ -67,6 +67,7 @@ class LivePhotoUnlockHook : XposedModule() {
                     if (app != null) {
                         try {
                             sAppContext = app.baseContext ?: app.applicationContext
+                            ModulePrefs.init(this)
                             registerAllHooks(app.classLoader)
                             scheduleConfigWrites()
                         } catch (t: Throwable) {
@@ -79,13 +80,17 @@ class LivePhotoUnlockHook : XposedModule() {
             log(Log.ERROR, TAG, "Instrumentation hook setup failed", t)
         }
 
-        // ===== 2. Activity onResume 兜底重试（配置写完后即短路零开销） =====
+        // ===== 2. Activity onResume 兜底重试 + 实况浏览静音会话重置 =====
         try {
             val ins = Class.forName("android.app.Instrumentation", false, param.classLoader)
             val m = ins.getDeclaredMethod("callActivityOnResume", android.app.Activity::class.java)
             hook(m)
                 .intercept { chain ->
                     val result = chain.proceed()
+                    val act = chain.getArgs().firstOrNull() as? android.app.Activity
+                    if (act != null) {
+                        runCatching { LivePhotoAutoPlay.onActivityResumed(act) }
+                    }
                     if (!allWritesDone()) {
                         try { attemptConfigWrites() } catch (_: Throwable) {}
                     }
@@ -162,7 +167,46 @@ class LivePhotoUnlockHook : XposedModule() {
         }
     }
 
-    private fun resolveTargets(loader: ClassLoader): Triple<Class<*>?, ResolvedGate?, ResolvedRemux?> {
+    private data class ResolvedTargets(
+        val wrapper: Class<*>?,
+        val gate: ResolvedGate?,
+        val remux: ResolvedRemux?,
+        val snsLineMgr: String,
+        val chatLiveLayer: String,
+        val historyLiveLayer: String,
+        val pickerPreviewLayer: String
+    )
+
+    private fun hasSnsLineMgrShape(cls: Class<*>): Boolean {
+        var has12 = false
+        var hasDoubleSparse = false
+        for (m in cls.declaredMethods) {
+            val p = m.parameterTypes
+            if (p.size == 12) has12 = true
+            else if (p.size == 6 && p[1] == android.util.SparseArray::class.java && p[2] == android.util.SparseArray::class.java) {
+                hasDoubleSparse = true
+            }
+        }
+        return has12 && hasDoubleSparse
+    }
+
+    private fun hasLiveLayerShape(cls: Class<*>, startMethod: String): Boolean =
+        runCatching {
+            cls.getDeclaredMethod("S")
+            cls.getDeclaredMethod(startMethod)
+            true
+        }.getOrDefault(false)
+
+    private fun hasPickerPreviewLayerShape(cls: Class<*>): Boolean =
+        runCatching {
+            cls.getDeclaredMethod("o")
+            cls.getDeclaredMethod("h")
+            cls.getDeclaredField("u")
+            cls.getDeclaredField("t")
+            true
+        }.getOrDefault(false)
+
+    private fun resolveTargets(loader: ClassLoader): ResolvedTargets {
         // 1. 反射快路径（结构校验，不会误中改名后的无关类）
         var wrapper: Class<*>? = null
         for (name in WRAPPER_CANDIDATES) {
@@ -184,14 +228,34 @@ class LivePhotoUnlockHook : XposedModule() {
             if (matched != null && matched.resultName.isNotEmpty()) { remux = matched; break }
         }
 
+        var snsLineMgr: String? = TimelineLiveBadge.DEFAULT_LINE_MGR.takeIf { name ->
+            runCatching { hasSnsLineMgrShape(Class.forName(name, false, loader)) }.getOrDefault(false)
+        }
+        var chatLiveLayer: String? = LivePhotoAutoPlay.DEFAULT_CHAT_LIVE_LAYER.takeIf { name ->
+            runCatching { hasLiveLayerShape(Class.forName(name, false, loader), "E0") }.getOrDefault(false)
+        }
+        var historyLiveLayer: String? = LivePhotoAutoPlay.DEFAULT_HISTORY_LIVE_LAYER.takeIf { name ->
+            runCatching { hasLiveLayerShape(Class.forName(name, false, loader), "F0") }.getOrDefault(false)
+        }
+        var pickerPreviewLayer: String? = LivePhotoAutoPlay.DEFAULT_PICKER_PREVIEW_LIVE_LAYER.takeIf { name ->
+            runCatching { hasPickerPreviewLayerShape(Class.forName(name, false, loader)) }.getOrDefault(false)
+        }
+
+        val needSnsLineMgr = ModulePrefs.enableLiveBadge && snsLineMgr == null
+        val needLiveLayers = ModulePrefs.enableAutoPlay && (chatLiveLayer == null || historyLiveLayer == null)
+        val needPickerLayer = ModulePrefs.enableAutoPlay && pickerPreviewLayer == null
+
         // 2. 任一未命中时，单趟扫描 APK 补全（微信升级漂移自适应）
-        if (wrapper == null || gate == null || remux == null) {
+        if (wrapper == null || gate == null || remux == null || needSnsLineMgr || needLiveLayers || needPickerLayer) {
             val probed = runCatching {
                 DexProbe.probeAll(
                     appApkPath(),
                     needWrapper = wrapper == null,
                     needViewGate = gate == null,
-                    needRemux = remux == null
+                    needRemux = remux == null,
+                    needSnsLineMgr = needSnsLineMgr,
+                    needLiveLayers = needLiveLayers,
+                    needPickerPreviewLayer = needPickerLayer
                 )
             }.getOrNull()
 
@@ -207,13 +271,40 @@ class LivePhotoUnlockHook : XposedModule() {
                 val cls = runCatching { Class.forName(probed.remux.worker, false, loader) }.getOrNull()
                 if (cls != null) remux = matchRemuxWorker(cls, probed.remux.result, loader)
             }
+            if (snsLineMgr == null && probed?.snsLineMgr != null) {
+                snsLineMgr = probed.snsLineMgr
+            }
+            if (probed != null && probed.liveLayers.isNotEmpty()) {
+                for (cand in probed.liveLayers) {
+                    val cls = runCatching { Class.forName(cand, false, loader) }.getOrNull() ?: continue
+                    if (chatLiveLayer == null && hasLiveLayerShape(cls, "E0")) {
+                        chatLiveLayer = cand
+                    } else if (historyLiveLayer == null && hasLiveLayerShape(cls, "F0")) {
+                        historyLiveLayer = cand
+                    }
+                }
+            }
+            if (pickerPreviewLayer == null && probed?.pickerPreviewLayer != null) {
+                pickerPreviewLayer = probed.pickerPreviewLayer
+            }
         }
-        return Triple(wrapper, gate, remux)
+        return ResolvedTargets(
+            wrapper = wrapper,
+            gate = gate,
+            remux = remux,
+            snsLineMgr = snsLineMgr ?: TimelineLiveBadge.DEFAULT_LINE_MGR,
+            chatLiveLayer = chatLiveLayer ?: LivePhotoAutoPlay.DEFAULT_CHAT_LIVE_LAYER,
+            historyLiveLayer = historyLiveLayer ?: LivePhotoAutoPlay.DEFAULT_HISTORY_LIVE_LAYER,
+            pickerPreviewLayer = pickerPreviewLayer ?: LivePhotoAutoPlay.DEFAULT_PICKER_PREVIEW_LIVE_LAYER
+        )
     }
 
     /** 在补丁已加载的最终 classloader 上注册所有 hook */
     private fun registerAllHooks(loader: ClassLoader) {
-        val (wpb, resolvedGate, resolvedRemux) = resolveTargets(loader)
+        val targets = resolveTargets(loader)
+        val wpb = targets.wrapper
+        val resolvedGate = targets.gate
+        val resolvedRemux = targets.remux
 
         // ----- 1. 实况包装类 <clinit> 后：e=true + 创建核心实例 b -----
         if (wpb != null) {
@@ -507,16 +598,23 @@ class LivePhotoUnlockHook : XposedModule() {
         val pixelStatus = runCatching { PixelVideoHelper.registerHooks(this, loader) }
             .getOrElse { "pixelErr=${it.javaClass.simpleName}" }
 
-        val badgeStatus = runCatching { TimelineLiveBadge.registerHooks(this, loader) }
+        val badgeStatus = runCatching { TimelineLiveBadge.registerHooks(this, loader, targets.snsLineMgr) }
             .getOrElse { "timelineBadge=err" }
-        val autoPlayStatus = runCatching { LivePhotoAutoPlay.registerHooks(this, loader) }
-            .getOrElse { "autoPlay=err" }
+        val autoPlayStatus = runCatching {
+            LivePhotoAutoPlay.registerHooks(
+                this,
+                loader,
+                chatLayerClass = targets.chatLiveLayer,
+                historyLayerClass = targets.historyLiveLayer,
+                pickerLayerClass = targets.pickerPreviewLayer
+            )
+        }.getOrElse { "autoPlay=err" }
 
         log(
             Log.INFO, TAG,
-            "ready v2.16.1: wrapper=${wpb?.name}, gate=${resolvedGate?.gateClass?.name}, " +
+            "ready v2.17.0: wrapper=${wpb?.name}, gate=${resolvedGate?.gateClass?.name}, " +
                 "remux=${resolvedRemux?.workerClass?.name}.${resolvedRemux?.chatMethod?.name}/${resolvedRemux?.snsMethod?.name}->${resolvedRemux?.resultName}, " +
-                "pickerLive=$pickerLiveHooked, $pixelStatus, $badgeStatus, $autoPlayStatus"
+                "pickerLive=$pickerLiveHooked, ${ModulePrefs.summary()}, $pixelStatus, $badgeStatus, $autoPlayStatus"
         )
     }
 

@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.livephotounlock.next"
         minSdk = 26
         targetSdk = 36
-        versionCode = 56
-        versionName = "2.16.1"
+        versionCode = 61
+        versionName = "2.17.0"
     }
 
     signingConfigs {
@@ -62,6 +62,7 @@ kotlin {
 
 dependencies {
     compileOnly(libs.libxposed.api)
+    implementation(libs.libxposed.service)
     testImplementation(kotlin("test"))
     testImplementation("junit:junit:4.13.2")
 }

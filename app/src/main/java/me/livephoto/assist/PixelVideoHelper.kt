@@ -62,9 +62,11 @@ internal object PixelVideoHelper {
     private const val CLS_TP_VIEW_CONTAINER = "com.tencent.mm.plugin.thumbplayer.view.ThumbPlayerViewContainer"
 
     fun registerHooks(module: XposedModule, loader: ClassLoader): String {
-        val playbackFixed = hookThumbPlayerPlayback(module, loader)
-        val sendFixed = hookTavSoftEncodeFix(module, loader)
-        val surfaceViewFixed = hookForceSurfaceViewPlayback(module, loader)
+        val colorOn = ModulePrefs.enablePixelColorFix
+        val sendOn = ModulePrefs.enableA17SendFix
+        val playbackFixed = if (colorOn) hookThumbPlayerPlayback(module, loader) else false
+        val sendFixed = if (sendOn) hookTavSoftEncodeFix(module, loader) else false
+        val surfaceViewFixed = if (colorOn) hookForceSurfaceViewPlayback(module, loader) else false
         return "pixelPlayback=$playbackFixed, tavSendFix=$sendFixed, surfaceView=$surfaceViewFixed"
     }
 

@@ -21,7 +21,10 @@ internal object DexProbe {
     data class AllTargets(
         val wrapper: String? = null,
         val viewGate: String? = null,
-        val remux: Remux? = null
+        val remux: Remux? = null,
+        val snsLineMgr: String? = null,
+        val liveLayers: List<String> = emptyList(),
+        val pickerPreviewLayer: String? = null
     )
 
     private const val CORE = "Lcom/motion/core/LivePhotoCore;"
@@ -29,19 +32,39 @@ internal object DexProbe {
     private const val PROVIDER = "Lcom/tencent/mm/plugin/recordvideo/jumper/RecordConfigProvider;"
     private const val PREVIEW_CFG = "Lcom/tencent/mm/repairer/config/chatting/RepairerConfigC2CLiveImagePreview;"
     private const val STORAGE_PREFIX = "Lcom/tencent/mm/storage/"
+    private const val SNS_UI_PREFIX = "Lcom/tencent/mm/plugin/sns/ui/"
+    private const val SPARSE_ARRAY = "Landroid/util/SparseArray;"
+    private const val LIVE_PLAY_BTN = "Lcom/tencent/mm/plugin/media/live/LivePlayButton;"
+    private const val MEDIA_DL_TEXT = "Lcom/tencent/mm/plugin/media/view/download/MediaDownloadText;"
+    private const val SHRINK_BOX = "Lcom/tencent/mm/plugin/media/view/ShrinkBox;"
+    private const val PICKER_PREVIEW_UI = "Lcom/tencent/mm/plugin/picker/preview/LocalMediaPreviewUI;"
+    private const val WE_IMAGE_VIEW = "Lcom/tencent/mm/ui/widget/imageview/WeImageView;"
+    private const val ON_PRE_DRAW = "Landroid/view/ViewTreeObserver\$OnPreDrawListener;"
+    private const val TEXT_VIEW = "Landroid/widget/TextView;"
 
     /** 单趟扫描 APK，仅探测尚未命中的目标，全部找到即提前结束 */
     fun probeAll(
         apkPath: String,
         needWrapper: Boolean = true,
         needViewGate: Boolean = true,
-        needRemux: Boolean = true
+        needRemux: Boolean = true,
+        needSnsLineMgr: Boolean = false,
+        needLiveLayers: Boolean = false,
+        needPickerPreviewLayer: Boolean = false
     ): AllTargets {
-        if (apkPath.isEmpty() || (!needWrapper && !needViewGate && !needRemux)) return AllTargets()
+        if (apkPath.isEmpty() || (
+                !needWrapper && !needViewGate && !needRemux &&
+                    !needSnsLineMgr && !needLiveLayers && !needPickerPreviewLayer
+                )
+        ) return AllTargets()
+
         var wrapper: String? = null
         var viewGateStrong: String? = null
         var viewGateWeak: String? = null
         var remux: Remux? = null
+        var snsLineMgr: String? = null
+        val liveLayers = LinkedHashSet<String>()
+        var pickerPreviewLayer: String? = null
 
         ZipFile(apkPath).use { zip ->
             val entries = zip.entries()
@@ -63,14 +86,33 @@ internal object DexProbe {
                 if (needRemux && remux == null) {
                     remux = findRemuxInParsed(dex)
                 }
+                if (needSnsLineMgr && snsLineMgr == null) {
+                    snsLineMgr = findSnsLineMgrInParsed(dex)
+                }
+                if (needLiveLayers && liveLayers.size < 2) {
+                    liveLayers.addAll(findLiveLayersInParsed(dex))
+                }
+                if (needPickerPreviewLayer && pickerPreviewLayer == null) {
+                    pickerPreviewLayer = findPickerPreviewLayerInParsed(dex)
+                }
 
                 val wDone = !needWrapper || wrapper != null
                 val gDone = !needViewGate || viewGateStrong != null
                 val rDone = !needRemux || remux != null
-                if (wDone && gDone && rDone) break
+                val sDone = !needSnsLineMgr || snsLineMgr != null
+                val lDone = !needLiveLayers || liveLayers.size >= 2
+                val pDone = !needPickerPreviewLayer || pickerPreviewLayer != null
+                if (wDone && gDone && rDone && sDone && lDone && pDone) break
             }
         }
-        return AllTargets(wrapper, viewGateStrong ?: viewGateWeak, remux)
+        return AllTargets(
+            wrapper = wrapper,
+            viewGate = viewGateStrong ?: viewGateWeak,
+            remux = remux,
+            snsLineMgr = snsLineMgr,
+            liveLayers = liveLayers.toList(),
+            pickerPreviewLayer = pickerPreviewLayer
+        )
     }
 
     fun findRemux(apkPath: String): Remux? =
@@ -268,6 +310,104 @@ internal object DexProbe {
         val pick = hasA.intersect(hasB).firstOrNull() ?: return null to null
         val dotted = pick.drop(1).dropLast(1).replace('/', '.')
         return if (hasPreviewCfg) dotted to null else null to dotted
+    }
+
+    internal fun findSnsLineMgrInDex(b: ByteArray): String? =
+        ParsedDex.parse(b)?.let { findSnsLineMgrInParsed(it) }
+
+    internal fun findLiveLayersInDex(b: ByteArray): List<String> =
+        ParsedDex.parse(b)?.let { findLiveLayersInParsed(it) } ?: emptyList()
+
+    internal fun findPickerPreviewLayerInDex(b: ByteArray): String? =
+        ParsedDex.parse(b)?.let { findPickerPreviewLayerInParsed(it) }
+
+    /**
+     * 朋友圈时间线多图管理器（8.0.81 = com.tencent.mm.plugin.sns.ui.vo）：
+     * 包路径 com.tencent.mm.plugin.sns.ui.*，同时声明 12 参方法与含双 SparseArray 参数的 6 参方法。
+     */
+    private fun findSnsLineMgrInParsed(d: ParsedDex): String? {
+        if (!d.types.contains(SPARSE_ARRAY)) return null
+        val r = d.r
+        val protoParams = d.protoParams()
+        val has12 = HashSet<String>()
+        val hasDoubleSparse = HashSet<String>()
+        for (k in 0 until d.methodSize) {
+            val o = d.methodOff + 8 * k
+            val cls = d.types.getOrNull(r.u2(o)) ?: continue
+            if (!cls.startsWith(SNS_UI_PREFIX) || cls.indexOf('/', SNS_UI_PREFIX.length) >= 0) continue
+            val params = protoParams.getOrNull(r.u2(o + 2)) ?: continue
+            if (params.size == 12) {
+                has12.add(cls)
+            } else if (params.size == 6 && params[1] == SPARSE_ARRAY && params[2] == SPARSE_ARRAY) {
+                hasDoubleSparse.add(cls)
+            }
+        }
+        val hit = has12.intersect(hasDoubleSparse).firstOrNull() ?: return null
+        return hit.drop(1).dropLast(1).replace('/', '.')
+    }
+
+    /**
+     * 聊天 / 聊天记录画廊实况层（8.0.81 = aw5.m0 / sq5.e2）：
+     * 与 LivePlayButton 同 dex 的短混淆类，同时声明 S()V、A(View)V 以及 (Self, Z, Z, Z, I, Object)V。
+     */
+    private fun findLiveLayersInParsed(d: ParsedDex): List<String> {
+        if (!d.types.contains(LIVE_PLAY_BTN) || !d.types.contains(MEDIA_DL_TEXT)) {
+            return emptyList()
+        }
+        val r = d.r
+        val protoParams = d.protoParams()
+        val protoRet = d.protoRet()
+        val flags = HashMap<String, Int>()
+        for (k in 0 until d.methodSize) {
+            val o = d.methodOff + 8 * k
+            val cls = d.types.getOrNull(r.u2(o)) ?: continue
+            if (!isShortObfuscatedClass(cls)) continue
+            val pi = r.u2(o + 2)
+            if (protoRet.getOrNull(pi) != "V") continue
+            val params = protoParams.getOrNull(pi) ?: continue
+            val bit = when {
+                params.isEmpty() && d.str(r.u4(o + 4)) == "S" -> 1
+                params.size == 1 && params[0] == "Landroid/view/View;" -> 2
+                params.size == 6 && params[0] == cls &&
+                    params[1] == "Z" && params[2] == "Z" && params[3] == "Z" &&
+                    params[4] == "I" && params[5] == "Ljava/lang/Object;" -> 4
+                else -> 0
+            }
+            if (bit != 0) {
+                flags[cls] = (flags[cls] ?: 0) or bit
+            }
+        }
+        return flags.entries
+            .filter { it.value == 7 }
+            .map { it.key.drop(1).dropLast(1).replace('/', '.') }
+    }
+
+    /**
+     * 新版聊天相册预览实况层（8.0.81 = v14.y）：
+     * 与 LocalMediaPreviewUI 同 dex，同时持有 WeImageView、ViewTreeObserver$OnPreDrawListener、TextView 字段。
+     */
+    private fun findPickerPreviewLayerInParsed(d: ParsedDex): String? {
+        if (!d.types.contains(PICKER_PREVIEW_UI) || !d.types.contains(WE_IMAGE_VIEW) || !d.types.contains(ON_PRE_DRAW)) {
+            return null
+        }
+        val r = d.r
+        val flags = HashMap<String, Int>()
+        for (k in 0 until d.fieldSize) {
+            val o = d.fieldOff + 8 * k
+            val owner = d.types.getOrNull(r.u2(o)) ?: continue
+            if (!isShortObfuscatedClass(owner)) continue
+            val bit = when (d.types.getOrNull(r.u2(o + 2))) {
+                WE_IMAGE_VIEW -> 1
+                ON_PRE_DRAW -> 2
+                TEXT_VIEW -> 4
+                else -> 0
+            }
+            if (bit != 0) {
+                flags[owner] = (flags[owner] ?: 0) or bit
+            }
+        }
+        val hit = flags.entries.firstOrNull { it.value == 7 }?.key ?: return null
+        return hit.drop(1).dropLast(1).replace('/', '.')
     }
 
     private fun isStorageMsgType(desc: String): Boolean {
