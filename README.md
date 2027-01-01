@@ -1,6 +1,13 @@
-# LivePhotoUnlock Next — 微信实况照片解锁（libxposed API 102）
+# LivePhotoUnlock Next — 类原生安卓微信实况照片解锁（主要适配 Pixel）
 
-基于开源项目 [`TYOPXN360/wechat-livephoto-unlock`](https://github.com/TYOPXN360/wechat-livephoto-unlock) 二次开发维护，面向微信 **8.0.81+** 及非白名单安卓机型（如 Pixel 等）完整解锁微信实况照片（Live Photo）：相册 LIVE 识别、聊天与朋友圈收发、动态播放与保存导出。
+> [!IMPORTANT]
+> **📥 下载最新版 APK（支持 LSPosed 在线自动更新）**
+>
+> - **直接下载 APK**：👉 [前往 LSPosed 官方发布仓库下载最新版](https://github.com/Xposed-Modules-Repo/io.github.livephotounlock.next/releases/latest)
+> - **LSPosed 管理器在线安装**：在 LSPosed → 仓库搜索 **`LivePhotoUnlock Next`**（包名 `io.github.livephotounlock.next`），或访问 [modules.lsposed.org](https://modules.lsposed.org/module/io.github.livephotounlock.next)
+> - 本源码仓库仅用于同步源代码，不再单独上传 APK 安装包，请务必从上方链接获取最新版本。
+
+基于开源项目 [`TYOPXN360/wechat-livephoto-unlock`](https://github.com/TYOPXN360/wechat-livephoto-unlock) 二次开发维护，面向**类原生安卓系统（主要针对 Google Pixel 深度优化）**及微信 **8.0.81+** 完整解锁微信实况照片（Live Photo）：相册 LIVE 识别、聊天与朋友圈收发、动态播放与保存导出。
 
 ---
 
