@@ -88,3 +88,9 @@
 ## 🙏 致谢
 
 - 上游原项目：[TYOPXN360/wechat-livephoto-unlock](https://github.com/TYOPXN360/wechat-livephoto-unlock)
+
+---
+
+## 📄 许可证
+
+本项目采用 [GNU General Public License v3.0 or later](LICENSE) 许可证（SPDX: `GPL-3.0-or-later`）。
