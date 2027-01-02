@@ -170,6 +170,17 @@ class SettingsActivity : Activity() {
             titleColor = titleColor,
             subColor = subColor,
             dividerColor = dividerColor,
+            withDivider = true
+        )
+        addToggleRow(
+            liveCard,
+            key = ModulePrefs.KEY_RELAX_DURATION,
+            defaultValue = true,
+            title = "放宽实况时长限制",
+            subtitle = "放宽朋友圈与聊天实况本地 4 秒上限至 10 秒（最终受微信服务端限制）",
+            titleColor = titleColor,
+            subColor = subColor,
+            dividerColor = dividerColor,
             withDivider = false
         )
         container.addView(liveCard, LinearLayout.LayoutParams(

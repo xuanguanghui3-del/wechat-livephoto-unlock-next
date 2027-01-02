@@ -174,7 +174,10 @@ class LivePhotoUnlockHook : XposedModule() {
         val snsLineMgr: String,
         val chatLiveLayer: String,
         val historyLiveLayer: String,
-        val pickerPreviewLayer: String
+        val pickerPreviewLayer: String,
+        val histHelper: String,
+        val histConverts: List<String>,
+        val histGridBase: String
     )
 
     private fun hasSnsLineMgrShape(cls: Class<*>): Boolean {
@@ -205,6 +208,21 @@ class LivePhotoUnlockHook : XposedModule() {
             cls.getDeclaredField("t")
             true
         }.getOrDefault(false)
+
+    private fun hasHistoryHelperShape(cls: Class<*>): Boolean =
+        cls.declaredMethods.any {
+            it.name == "a" && it.parameterTypes.size == 2 && Modifier.isStatic(it.modifiers)
+        }
+
+    private fun hasHistoryGridBaseShape(cls: Class<*>): Boolean =
+        cls.declaredMethods.any {
+            it.name == "v" && it.parameterTypes.size == 1
+        }
+
+    private fun hasHistoryConvertShape(cls: Class<*>): Boolean =
+        cls.declaredMethods.any {
+            it.name == "s" && it.parameterTypes.size == 3 && it.parameterTypes[0] == Context::class.java
+        }
 
     private fun resolveTargets(loader: ClassLoader): ResolvedTargets {
         // 1. 反射快路径（结构校验，不会误中改名后的无关类）
@@ -240,13 +258,23 @@ class LivePhotoUnlockHook : XposedModule() {
         var pickerPreviewLayer: String? = LivePhotoAutoPlay.DEFAULT_PICKER_PREVIEW_LIVE_LAYER.takeIf { name ->
             runCatching { hasPickerPreviewLayerShape(Class.forName(name, false, loader)) }.getOrDefault(false)
         }
+        var histHelper: String? = TimelineLiveBadge.DEFAULT_HIST_HELPER.takeIf { name ->
+            runCatching { hasHistoryHelperShape(Class.forName(name, false, loader)) }.getOrDefault(false)
+        }
+        var histConverts: List<String>? = TimelineLiveBadge.DEFAULT_HIST_CONVERT.takeIf { name ->
+            runCatching { hasHistoryConvertShape(Class.forName(name, false, loader)) }.getOrDefault(false)
+        }?.let { listOf(it) }
+        var histGridBase: String? = TimelineLiveBadge.DEFAULT_HIST_BASE.takeIf { name ->
+            runCatching { hasHistoryGridBaseShape(Class.forName(name, false, loader)) }.getOrDefault(false)
+        }
 
         val needSnsLineMgr = ModulePrefs.enableLiveBadge && snsLineMgr == null
+        val needHistoryGrid = ModulePrefs.enableLiveBadge && (histHelper == null || histConverts == null || histGridBase == null)
         val needLiveLayers = ModulePrefs.enableAutoPlay && (chatLiveLayer == null || historyLiveLayer == null)
         val needPickerLayer = ModulePrefs.enableAutoPlay && pickerPreviewLayer == null
 
         // 2. 任一未命中时，单趟扫描 APK 补全（微信升级漂移自适应）
-        if (wrapper == null || gate == null || remux == null || needSnsLineMgr || needLiveLayers || needPickerLayer) {
+        if (wrapper == null || gate == null || remux == null || needSnsLineMgr || needHistoryGrid || needLiveLayers || needPickerLayer) {
             val probed = runCatching {
                 DexProbe.probeAll(
                     appApkPath(),
@@ -255,7 +283,8 @@ class LivePhotoUnlockHook : XposedModule() {
                     needRemux = remux == null,
                     needSnsLineMgr = needSnsLineMgr,
                     needLiveLayers = needLiveLayers,
-                    needPickerPreviewLayer = needPickerLayer
+                    needPickerPreviewLayer = needPickerLayer,
+                    needHistoryGrid = needHistoryGrid
                 )
             }.getOrNull()
 
@@ -273,6 +302,11 @@ class LivePhotoUnlockHook : XposedModule() {
             }
             if (snsLineMgr == null && probed?.snsLineMgr != null) {
                 snsLineMgr = probed.snsLineMgr
+            }
+            if (needHistoryGrid && probed?.historyGrid != null) {
+                if (histHelper == null) histHelper = probed.historyGrid.helper
+                if (histConverts == null) histConverts = probed.historyGrid.converts
+                if (histGridBase == null) histGridBase = probed.historyGrid.gridBase
             }
             if (probed != null && probed.liveLayers.isNotEmpty()) {
                 for (cand in probed.liveLayers) {
@@ -295,7 +329,10 @@ class LivePhotoUnlockHook : XposedModule() {
             snsLineMgr = snsLineMgr ?: TimelineLiveBadge.DEFAULT_LINE_MGR,
             chatLiveLayer = chatLiveLayer ?: LivePhotoAutoPlay.DEFAULT_CHAT_LIVE_LAYER,
             historyLiveLayer = historyLiveLayer ?: LivePhotoAutoPlay.DEFAULT_HISTORY_LIVE_LAYER,
-            pickerPreviewLayer = pickerPreviewLayer ?: LivePhotoAutoPlay.DEFAULT_PICKER_PREVIEW_LIVE_LAYER
+            pickerPreviewLayer = pickerPreviewLayer ?: LivePhotoAutoPlay.DEFAULT_PICKER_PREVIEW_LIVE_LAYER,
+            histHelper = histHelper ?: TimelineLiveBadge.DEFAULT_HIST_HELPER,
+            histConverts = histConverts ?: listOf(TimelineLiveBadge.DEFAULT_HIST_CONVERT),
+            histGridBase = histGridBase ?: TimelineLiveBadge.DEFAULT_HIST_BASE
         )
     }
 
@@ -404,17 +441,30 @@ class LivePhotoUnlockHook : XposedModule() {
             }
         }
 
-        // ----- 4. 聊天实况查看与发送门控（RepairerConfig 默认值 + gate.a()Z + gate.b(msg)Z） -----
+        // ----- 4. 聊天实况查看、发送与转发门控（RepairerConfig 默认值 + gate.a()Z + gate.b(msg)Z） -----
         for (cfgName in arrayOf(
             CLS_PREVIEW_CFG,
             CLS_SEND_CFG,
-            CLS_ALBUM_AUTO_CFG
+            CLS_ALBUM_AUTO_CFG,
+            CLS_MSG_LIVE_FORWARD_CFG
         )) {
             runCatching {
                 val cfg = Class.forName(cfgName, false, loader)
                 val c = cfg.declaredMethods.firstOrNull { it.name == "c" && it.parameterTypes.isEmpty() }
                 if (c != null) {
                     hook(c).setPriority(PRIORITY_HIGHEST).intercept { _ -> 1 }
+                }
+            }
+        }
+
+        if (ModulePrefs.enableRelaxLiveDuration) {
+            for (durCfgName in arrayOf(CLS_SNS_MAX_DUR_CFG, CLS_C2C_MAX_DUR_CFG)) {
+                runCatching {
+                    val cfg = Class.forName(durCfgName, false, loader)
+                    val c = cfg.declaredMethods.firstOrNull { it.name == "c" && it.parameterTypes.isEmpty() }
+                    if (c != null) {
+                        hook(c).setPriority(PRIORITY_HIGHEST).intercept { _ -> RELAXED_LIVE_DURATION_MS }
+                    }
                 }
             }
         }
@@ -598,8 +648,16 @@ class LivePhotoUnlockHook : XposedModule() {
         val pixelStatus = runCatching { PixelVideoHelper.registerHooks(this, loader) }
             .getOrElse { "pixelErr=${it.javaClass.simpleName}" }
 
-        val badgeStatus = runCatching { TimelineLiveBadge.registerHooks(this, loader, targets.snsLineMgr) }
-            .getOrElse { "timelineBadge=err" }
+        val badgeStatus = runCatching {
+            TimelineLiveBadge.registerHooks(
+                this,
+                loader,
+                snsLineMgrClass = targets.snsLineMgr,
+                histHelperClass = targets.histHelper,
+                histConvertClasses = targets.histConverts,
+                histGridBaseClass = targets.histGridBase
+            )
+        }.getOrElse { "timelineBadge=err" }
         val autoPlayStatus = runCatching {
             LivePhotoAutoPlay.registerHooks(
                 this,
@@ -612,7 +670,7 @@ class LivePhotoUnlockHook : XposedModule() {
 
         log(
             Log.INFO, TAG,
-            "ready v2.17.0: wrapper=${wpb?.name}, gate=${resolvedGate?.gateClass?.name}, " +
+            "ready v2.18.0: wrapper=${wpb?.name}, gate=${resolvedGate?.gateClass?.name}, " +
                 "remux=${resolvedRemux?.workerClass?.name}.${resolvedRemux?.chatMethod?.name}/${resolvedRemux?.snsMethod?.name}->${resolvedRemux?.resultName}, " +
                 "pickerLive=$pickerLiveHooked, ${ModulePrefs.summary()}, $pixelStatus, $badgeStatus, $autoPlayStatus"
         )
@@ -734,8 +792,10 @@ class LivePhotoUnlockHook : XposedModule() {
             val sizeField = if (meta.width > 0 && meta.height > 0) {
                 ",\"videoWidth\":${meta.width},\"videoHeight\":${meta.height}"
             } else ""
+            val rawCoverTs = LivePhotoMedia.findCoverTimestampMs(src)
+            val coverTsMs = if (rawCoverTs > 0L && (meta.durationMs <= 0L || rawCoverTs <= meta.durationMs)) rawCoverTs else 0L
             "{\"errorCode\":0,\"videoPath\":\"${dst.absolutePath.replace("\\", "\\\\")}\"," +
-                "\"videoSize\":$copied$durField$sizeField,\"coverTimeStampMs\":0}"
+                "\"videoSize\":$copied$durField$sizeField,\"coverTimeStampMs\":$coverTsMs}"
         } catch (t: Throwable) {
             log(Log.ERROR, TAG, "tryExtractVideo($srcPath) failed", t)
             null
@@ -838,8 +898,14 @@ class LivePhotoUnlockHook : XposedModule() {
         if (jpegLen <= 256 * 1024L) {
             return LivePhotoMedia.streamCopyRange(src, 0L, jpegLen, dst) > 0L
         }
-        // 大图缩放到最长边 ≤ 960px 再以 JPEG 85 质量输出，失败再退回流式原样截取
+        // 大图按 EXIF 校正方向并缩放到最长边 ≤ 960px，以 JPEG 88 质量输出，失败再退回流式原样截取
         val resized = try {
+            val orientation = runCatching {
+                android.media.ExifInterface(src.absolutePath).getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
             val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
             android.graphics.BitmapFactory.decodeFile(src.absolutePath, opts)
             val maxDim = maxOf(opts.outWidth, opts.outHeight)
@@ -850,7 +916,7 @@ class LivePhotoUnlockHook : XposedModule() {
                 val bmp = android.graphics.BitmapFactory.decodeFile(src.absolutePath, decOpts)
                 if (bmp != null) {
                     try {
-                        saveBitmapAsThumb(bmp, dst)
+                        saveBitmapAsThumb(bmp, dst, orientation)
                     } finally {
                         bmp.recycle()
                     }
@@ -882,23 +948,45 @@ class LivePhotoUnlockHook : XposedModule() {
         }
     }
 
-    private fun saveBitmapAsThumb(bmp: android.graphics.Bitmap, dst: File): Boolean {
+    private fun saveBitmapAsThumb(
+        bmp: android.graphics.Bitmap,
+        dst: File,
+        orientation: Int = android.media.ExifInterface.ORIENTATION_NORMAL
+    ): Boolean {
         val maxEdge = 960
         val w = bmp.width
         val h = bmp.height
-        val target = if (w > maxEdge || h > maxEdge) {
-            val scale = maxEdge.toFloat() / maxOf(w, h).toFloat()
-            android.graphics.Bitmap.createScaledBitmap(
-                bmp,
-                (w * scale).toInt().coerceAtLeast(1),
-                (h * scale).toInt().coerceAtLeast(1),
-                true
-            )
+        val matrix = android.graphics.Matrix()
+        when (orientation) {
+            android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.postRotate(180f)
+                matrix.postScale(-1f, 1f)
+            }
+            android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(-90f)
+        }
+        val maxDim = maxOf(w, h)
+        if (maxDim > maxEdge) {
+            val scale = maxEdge.toFloat() / maxDim.toFloat()
+            matrix.postScale(scale, scale)
+        }
+        val target = if (!matrix.isIdentity) {
+            android.graphics.Bitmap.createBitmap(bmp, 0, 0, w, h, matrix, true)
         } else bmp
         return try {
             dst.parentFile?.mkdirs()
             java.io.FileOutputStream(dst).use { fos ->
-                target.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, fos)
+                target.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, fos)
             }
             dst.isFile && dst.length() > 0L
         } finally {
@@ -914,6 +1002,7 @@ class LivePhotoUnlockHook : XposedModule() {
             val videoPath = obj.optString("videoPath")
             val coverPath = obj.optString("coverPath")
             val exportPath = obj.optString("exportPath")
+            val coverTsMs = obj.optLong("coverTimeStampMs", -1L)
             if (exportPath.isEmpty()) return false
 
             var imgFile: File? = coverPath.takeIf { it.isNotEmpty() }?.let { File(it) }
@@ -945,7 +1034,10 @@ class LivePhotoUnlockHook : XposedModule() {
             }
             val resolvedVideo = videoFile ?: return false
 
-            val ok = LivePhotoMedia.streamConcat(resolvedImg, pureImgLen, resolvedVideo, videoOffset, File(exportPath))
+            val presentationTimestampUs = if (coverTsMs >= 0L) coverTsMs * 1000L else -1L
+            val ok = LivePhotoMedia.streamConcat(
+                resolvedImg, pureImgLen, resolvedVideo, videoOffset, File(exportPath), presentationTimestampUs
+            )
             if (!ok) return false
 
             if (coverPath.isNotEmpty()) {
@@ -1016,6 +1108,21 @@ class LivePhotoUnlockHook : XposedModule() {
                         if (mmkvGetInt(mkv, key, -1) != targetVal) {
                             mmkvPutInt(mkv, key, targetVal)
                             changed = true
+                        }
+                    }
+                    if (ModulePrefs.enableRelaxLiveDuration) {
+                        for (key in DURATION_REPAIRER_KEYS) {
+                            if (mmkvGetString(mkv, key, "") != RELAXED_LIVE_DURATION_MS) {
+                                mmkvPutString(mkv, key, RELAXED_LIVE_DURATION_MS)
+                                changed = true
+                            }
+                        }
+                    } else {
+                        for (key in DURATION_REPAIRER_KEYS) {
+                            if (mmkvGetString(mkv, key, "") == RELAXED_LIVE_DURATION_MS) {
+                                mmkvPutString(mkv, key, "4000")
+                                changed = true
+                            }
                         }
                     }
                     if (changed) mmkvSync(mkv)
@@ -1124,6 +1231,15 @@ class LivePhotoUnlockHook : XposedModule() {
         }
     }
 
+    private fun mmkvGetString(mkv: Any, key: String, def: String): String {
+        return try {
+            mkv.javaClass.getMethod("getString", String::class.java, String::class.java)
+                .invoke(mkv, key, def) as? String ?: def
+        } catch (_: Throwable) {
+            def
+        }
+    }
+
     private fun mmkvSync(mkv: Any) {
         try {
             mkv.javaClass.getMethod("sync").invoke(mkv)
@@ -1160,6 +1276,10 @@ class LivePhotoUnlockHook : XposedModule() {
         private const val CLS_PREVIEW_CFG = "com.tencent.mm.repairer.config.chatting.RepairerConfigC2CLiveImagePreview"
         private const val CLS_SEND_CFG = "com.tencent.mm.repairer.config.chatting.RepairerConfigC2CLiveImageSend"
         private const val CLS_ALBUM_AUTO_CFG = "com.tencent.mm.repairer.config.chatting.RepairerConfigC2CLiveAlbumAutoEnableConfig"
+        private const val CLS_MSG_LIVE_FORWARD_CFG = "com.tencent.mm.repairer.config.msgsend.RepairerConfigMsgLivePhotoImg"
+        private const val CLS_SNS_MAX_DUR_CFG = "com.tencent.mm.repairer.config.livephoto.RepairerConfigSnsLivePhotoMaxDuration"
+        private const val CLS_C2C_MAX_DUR_CFG = "com.tencent.mm.repairer.config.chatting.RepairerConfigLiveDurationConfig"
+        private const val RELAXED_LIVE_DURATION_MS = "10000"
         private const val CLS_LOCAL_MEDIA_PICKER_UI = "com.tencent.mm.plugin.picker.LocalMediaPickerUI"
         private const val CLS_CHATTING_PICKER_PROVIDER = "com.tencent.mm.plugin.picker.scene.chatting.ChattingLocalMediaPickerFeatureProvider"
         private const val EXTRA_PICKER_PROVIDER = "local_media_picker_feature_provider"
@@ -1191,12 +1311,17 @@ class LivePhotoUnlockHook : XposedModule() {
             "RepairerConfig_Chatting_C2C_Live_Send_V4",
             "RepairerConfig_Chatting_C2C_Live_Album_Auto_Enable",
             "RepairerConfig_Chatting_C2C_Live_Hevc_Soft_Encode",
+            "RepairerConfig_MsgLivePhotoImg",
             "RepairerConfig_SnsSaveLivePhoto",
             "RepairerConfig_SnsPublishLivePhoto",
             "RepairerConfig_SnsCheckSysLivePhoto",
             "RepairerConfig_SnsLivePhotoPreDownload",
             "RepairerConfig_SnsPreDownloadLivePhoto",
             "RepairerConfig_TextStatus_Gallery_LivePhoto_Enable",
+        )
+        private val DURATION_REPAIRER_KEYS = arrayOf(
+            "RepairerConfig_SnsLivePhoto_Max_Duration",
+            "RepairerConfig_Chatting_C2C_Live_Duration"
         )
 
         private const val SP_SYSTEM_CONFIG = "system_config_prefs"

@@ -47,9 +47,9 @@ internal object TimelineLiveBadge {
     internal const val DEFAULT_LINE_MGR = "com.tencent.mm.plugin.sns.ui.vo"
     private const val CLS_TAG_CONTAINER = "com.tencent.mm.plugin.sns.ui.MaskImageWithLivePhotoTagView"
     private const val CLS_CHAT_IMG_VIEW = "com.tencent.mm.ui.chatting.viewitems.mvvmview.ChattingImgMvvmView"
-    private const val CLS_HIST_IMG_HELPER = "o61.mb"
-    private const val CLS_HIST_IMG_CONVERT = "yq5.f2"
-    private const val CLS_HIST_GRID_BASE = "pq5.j0"
+    internal const val DEFAULT_HIST_HELPER = "o61.mb"
+    internal const val DEFAULT_HIST_CONVERT = "yq5.f2"
+    internal const val DEFAULT_HIST_BASE = "pq5.j0"
     private const val CHAT_BADGE_TAG = "livephoto_chat_badge_v1"
 
     // 兼容 <live size="123" />（属性）与 <live><size>123</size></live>（子元素）两种 WeChat XML 格式
@@ -74,14 +74,17 @@ internal object TimelineLiveBadge {
     fun registerHooks(
         module: XposedModule,
         loader: ClassLoader,
-        snsLineMgrClass: String = DEFAULT_LINE_MGR
+        snsLineMgrClass: String = DEFAULT_LINE_MGR,
+        histHelperClass: String = DEFAULT_HIST_HELPER,
+        histConvertClasses: List<String> = listOf(DEFAULT_HIST_CONVERT),
+        histGridBaseClass: String = DEFAULT_HIST_BASE
     ): String {
         if (!ModulePrefs.enableLiveBadge) {
             return "timelineBadge=disabled, chatBadge=disabled, histBadge=disabled"
         }
         val snsCount = hookSnsTimelineBadge(module, loader, snsLineMgrClass)
         val chatOk = hookChatImgBadge(module, loader)
-        val histOk = hookHistoryGridBadge(module, loader)
+        val histOk = hookHistoryGridBadge(module, loader, histHelperClass, histConvertClasses, histGridBaseClass)
         return "timelineBadge=${snsCount > 0 && snsLiveField != null}(n=$snsCount), chatBadge=$chatOk, histBadge=$histOk"
     }
 
@@ -207,18 +210,19 @@ internal object TimelineLiveBadge {
 
     // ==================== 3. 聊天「所有图片/视频/文件」宫格缩略图实况角标 ====================
 
-    private fun hookHistoryGridBadge(module: XposedModule, loader: ClassLoader): Boolean {
+    private fun hookHistoryGridBadge(
+        module: XposedModule,
+        loader: ClassLoader,
+        helperClassName: String,
+        convertClassNames: List<String>,
+        baseClassName: String
+    ): Boolean {
         return runCatching {
-            val helperCls = Class.forName(CLS_HIST_IMG_HELPER, false, loader)
-            val convertCls = Class.forName(CLS_HIST_IMG_CONVERT, false, loader)
-            val baseCls = Class.forName(CLS_HIST_GRID_BASE, false, loader)
+            val helperCls = Class.forName(helperClassName, false, loader)
+            val baseCls = Class.forName(baseClassName, false, loader)
 
             val mbMethod = helperCls.declaredMethods.firstOrNull {
                 it.name == "a" && it.parameterTypes.size == 2 && Modifier.isStatic(it.modifiers)
-            } ?: return false
-            val bindMethod = convertCls.declaredMethods.firstOrNull {
-                it.name == "s" && it.parameterTypes.size == 3 &&
-                    it.parameterTypes[0] == Context::class.java
             } ?: return false
             val resetMethod = baseCls.declaredMethods.firstOrNull {
                 it.name == "v" && it.parameterTypes.size == 1
@@ -238,45 +242,70 @@ internal object TimelineLiveBadge {
             }
 
             // 宫格图片项绑定：um.l2 (binding) + yq5.h2 (viewModel -> h2.a: iv3.g -> localId at d+0)
-            var h2InfoField: Field? = null
+            val vmInfoFieldCache = HashMap<Class<*>, Field?>()
             var hBaseIdxField: Field? = null
             var getLongMethod: Method? = null
             var vbRootField: Field? = null
             var vbImageMethod: Method? = null
+            var hookedAnyConvert = false
 
-            bindMethod.isAccessible = true
-            module.hook(bindMethod).setPriority(XposedInterface.PRIORITY_DEFAULT).intercept { chain ->
-                val res = chain.proceed()
+            for (convertName in convertClassNames) {
                 runCatching {
-                    val args = chain.getArgs()
-                    val binding = args[1] ?: return@runCatching
-                    val vm = args[2] ?: return@runCatching
+                    val convertCls = Class.forName(convertName, false, loader)
+                    val bindMethod = convertCls.declaredMethods.firstOrNull {
+                        it.name == "s" && it.parameterTypes.size == 3 &&
+                            it.parameterTypes[0] == Context::class.java
+                    } ?: return@runCatching
 
-                    val fInfo = h2InfoField ?: vm.javaClass.getDeclaredField("a")
-                        .apply { isAccessible = true }.also { h2InfoField = it }
-                    val gObj = fInfo.get(vm) ?: return@runCatching
+                    bindMethod.isAccessible = true
+                    module.hook(bindMethod).setPriority(XposedInterface.PRIORITY_DEFAULT).intercept { chain ->
+                        val res = chain.proceed()
+                        runCatching {
+                            val args = chain.getArgs()
+                            val binding = args[1] ?: return@runCatching
+                            val vm = args[2] ?: return@runCatching
 
-                    val fIdx = hBaseIdxField ?: findFieldInHierarchy(gObj.javaClass, "d")
-                        ?.also { hBaseIdxField = it } ?: return@runCatching
-                    val mGetLong = getLongMethod ?: findMethodInHierarchy(
-                        gObj.javaClass, "getLong", Int::class.javaPrimitiveType!!
-                    )?.also { getLongMethod = it } ?: return@runCatching
+                            val vmCls = vm.javaClass
+                            val fInfo = synchronized(vmInfoFieldCache) {
+                                if (vmInfoFieldCache.containsKey(vmCls)) {
+                                    vmInfoFieldCache[vmCls]
+                                } else {
+                                    val found = runCatching {
+                                        vmCls.getDeclaredField("a")
+                                            .takeIf { !it.type.isPrimitive }
+                                            ?.apply { isAccessible = true }
+                                    }.getOrNull()
+                                    vmInfoFieldCache[vmCls] = found
+                                    found
+                                }
+                            } ?: return@runCatching
 
-                    val baseIdx = fIdx.getInt(gObj)
-                    val msgId = (mGetLong.invoke(gObj, baseIdx) as? Long) ?: 0L
-                    val isLive = msgId != 0L && msgLiveCache.get(msgId) == true
+                            val gObj = fInfo.get(vm) ?: return@runCatching
+                            val fIdx = hBaseIdxField ?: findFieldInHierarchy(gObj.javaClass, "d")
+                                ?.also { hBaseIdxField = it } ?: return@runCatching
+                            val mGetLong = getLongMethod ?: findMethodInHierarchy(
+                                gObj.javaClass, "getLong", Int::class.javaPrimitiveType!!
+                            )?.also { getLongMethod = it } ?: return@runCatching
 
-                    val container = resolveHistoryItemContainer(
-                        binding,
-                        { vbImageMethod ?: binding.javaClass.getDeclaredMethod("a").apply { isAccessible = true }.also { vbImageMethod = it } },
-                        { vbRootField ?: binding.javaClass.getDeclaredField("a").apply { isAccessible = true }.also { vbRootField = it } }
-                    )
-                    if (container != null) {
-                        updateOverlayBadge(container, isLive, marginDp = 4f)
+                            val baseIdx = fIdx.getInt(gObj)
+                            val msgId = (mGetLong.invoke(gObj, baseIdx) as? Long) ?: 0L
+                            val isLive = msgId != 0L && msgLiveCache.get(msgId) == true
+
+                            val container = resolveHistoryItemContainer(
+                                binding,
+                                { vbImageMethod ?: binding.javaClass.getDeclaredMethod("a").apply { isAccessible = true }.also { vbImageMethod = it } },
+                                { vbRootField ?: binding.javaClass.getDeclaredField("a").apply { isAccessible = true }.also { vbRootField = it } }
+                            )
+                            if (container != null) {
+                                updateOverlayBadge(container, isLive, marginDp = 4f)
+                            }
+                        }
+                        res
                     }
+                    hookedAnyConvert = true
                 }
-                res
             }
+            if (!hookedAnyConvert) return false
 
             // 复用重置时隐藏角标，避免普通图片或视频格出现残留
             if (resetMethod != null) {

@@ -18,6 +18,7 @@ internal object ModulePrefs {
     const val KEY_AUTO_PLAY_MUTE = "enable_auto_play_mute"
     const val KEY_PIXEL_COLOR_FIX = "enable_pixel_color_fix"
     const val KEY_A17_SEND_FIX = "enable_a17_send_fix"
+    const val KEY_RELAX_DURATION = "enable_relax_live_duration"
 
     @Volatile private var remotePrefs: SharedPreferences? = null
 
@@ -40,11 +41,14 @@ internal object ModulePrefs {
     val enableA17SendFix: Boolean
         get() = readBool(KEY_A17_SEND_FIX, true)
 
+    val enableRelaxLiveDuration: Boolean
+        get() = readBool(KEY_RELAX_DURATION, true)
+
     private fun readBool(key: String, def: Boolean): Boolean {
         val sp = remotePrefs ?: return def
         return runCatching { sp.getBoolean(key, def) }.getOrDefault(def)
     }
 
     fun summary(): String =
-        "prefs(badge=$enableLiveBadge,autoPlay=$enableAutoPlay,mute=$enableAutoPlayMute,pixelColor=$enablePixelColorFix,a17Send=$enableA17SendFix)"
+        "prefs(badge=$enableLiveBadge,autoPlay=$enableAutoPlay,mute=$enableAutoPlayMute,pixelColor=$enablePixelColorFix,a17Send=$enableA17SendFix,relaxDur=$enableRelaxLiveDuration)"
 }

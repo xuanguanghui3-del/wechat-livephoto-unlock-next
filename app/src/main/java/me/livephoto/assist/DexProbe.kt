@@ -18,13 +18,16 @@ internal object DexProbe {
 
     data class Remux(val worker: String, val chat: String, val sns: String, val result: String)
 
+    data class HistoryGrid(val helper: String, val gridBase: String, val converts: List<String>)
+
     data class AllTargets(
         val wrapper: String? = null,
         val viewGate: String? = null,
         val remux: Remux? = null,
         val snsLineMgr: String? = null,
         val liveLayers: List<String> = emptyList(),
-        val pickerPreviewLayer: String? = null
+        val pickerPreviewLayer: String? = null,
+        val historyGrid: HistoryGrid? = null
     )
 
     private const val CORE = "Lcom/motion/core/LivePhotoCore;"
@@ -41,6 +44,9 @@ internal object DexProbe {
     private const val WE_IMAGE_VIEW = "Lcom/tencent/mm/ui/widget/imageview/WeImageView;"
     private const val ON_PRE_DRAW = "Landroid/view/ViewTreeObserver\$OnPreDrawListener;"
     private const val TEXT_VIEW = "Landroid/widget/TextView;"
+    private const val RECYCLER_VIEW = "Landroidx/recyclerview/widget/RecyclerView;"
+    private const val COLOR_DRAWABLE = "Landroid/graphics/drawable/ColorDrawable;"
+    private const val CHECK_BOX = "Landroid/widget/CheckBox;"
 
     /** 单趟扫描 APK，仅探测尚未命中的目标，全部找到即提前结束 */
     fun probeAll(
@@ -50,11 +56,13 @@ internal object DexProbe {
         needRemux: Boolean = true,
         needSnsLineMgr: Boolean = false,
         needLiveLayers: Boolean = false,
-        needPickerPreviewLayer: Boolean = false
+        needPickerPreviewLayer: Boolean = false,
+        needHistoryGrid: Boolean = false
     ): AllTargets {
         if (apkPath.isEmpty() || (
                 !needWrapper && !needViewGate && !needRemux &&
-                    !needSnsLineMgr && !needLiveLayers && !needPickerPreviewLayer
+                    !needSnsLineMgr && !needLiveLayers && !needPickerPreviewLayer &&
+                    !needHistoryGrid
                 )
         ) return AllTargets()
 
@@ -65,6 +73,7 @@ internal object DexProbe {
         var snsLineMgr: String? = null
         val liveLayers = LinkedHashSet<String>()
         var pickerPreviewLayer: String? = null
+        var historyGrid: HistoryGrid? = null
 
         ZipFile(apkPath).use { zip ->
             val entries = zip.entries()
@@ -95,6 +104,9 @@ internal object DexProbe {
                 if (needPickerPreviewLayer && pickerPreviewLayer == null) {
                     pickerPreviewLayer = findPickerPreviewLayerInParsed(dex)
                 }
+                if (needHistoryGrid && historyGrid == null) {
+                    historyGrid = findHistoryGridInParsed(dex)
+                }
 
                 val wDone = !needWrapper || wrapper != null
                 val gDone = !needViewGate || viewGateStrong != null
@@ -102,7 +114,8 @@ internal object DexProbe {
                 val sDone = !needSnsLineMgr || snsLineMgr != null
                 val lDone = !needLiveLayers || liveLayers.size >= 2
                 val pDone = !needPickerPreviewLayer || pickerPreviewLayer != null
-                if (wDone && gDone && rDone && sDone && lDone && pDone) break
+                val hDone = !needHistoryGrid || historyGrid != null
+                if (wDone && gDone && rDone && sDone && lDone && pDone && hDone) break
             }
         }
         return AllTargets(
@@ -111,7 +124,8 @@ internal object DexProbe {
             remux = remux,
             snsLineMgr = snsLineMgr,
             liveLayers = liveLayers.toList(),
-            pickerPreviewLayer = pickerPreviewLayer
+            pickerPreviewLayer = pickerPreviewLayer,
+            historyGrid = historyGrid
         )
     }
 
@@ -173,7 +187,9 @@ internal object DexProbe {
         val fieldSize: Int,
         val fieldOff: Int,
         val methodSize: Int,
-        val methodOff: Int
+        val methodOff: Int,
+        val classDefSize: Int,
+        val classDefOff: Int
     ) {
         private var cachedProtoParams: Array<List<String>>? = null
         private var cachedProtoRet: Array<String>? = null
@@ -207,12 +223,19 @@ internal object DexProbe {
                 val protoSize = r.u4(0x48); val protoOff = r.u4(0x4c)
                 val fieldSize = r.u4(0x50); val fieldOff = r.u4(0x54)
                 val methodSize = r.u4(0x58); val methodOff = r.u4(0x5c)
+                val classDefSize = r.u4(0x60); val classDefOff = r.u4(0x64)
                 if (strSize <= 0 || strSize > 5_000_000 || typeSize > 1_000_000 ||
-                    protoSize > 1_000_000 || fieldSize > 3_000_000 || methodSize > 5_000_000
+                    protoSize > 1_000_000 || fieldSize > 3_000_000 || methodSize > 5_000_000 ||
+                    classDefSize < 0 || classDefSize > 1_000_000 ||
+                    classDefOff.toLong() + classDefSize.toLong() * 32L > b.size.toLong()
                 ) return null
                 val strData = IntArray(strSize) { k -> r.u4(strOff + 4 * k) }
                 val types = Array(typeSize) { k -> r.mutf8(r.u4(typeOff + 4 * k), strData) }
-                return ParsedDex(r, strData, types, protoSize, protoOff, fieldSize, fieldOff, methodSize, methodOff)
+                return ParsedDex(
+                    r, strData, types, protoSize, protoOff,
+                    fieldSize, fieldOff, methodSize, methodOff,
+                    classDefSize, classDefOff
+                )
             }
         }
     }
@@ -320,6 +343,92 @@ internal object DexProbe {
 
     internal fun findPickerPreviewLayerInDex(b: ByteArray): String? =
         ParsedDex.parse(b)?.let { findPickerPreviewLayerInParsed(it) }
+
+    internal fun findHistoryGridInDex(b: ByteArray): HistoryGrid? =
+        ParsedDex.parse(b)?.let { findHistoryGridInParsed(it) }
+
+    /**
+     * 聊天「图片与视频」历史宫格（8.0.81 = helper:o61.mb / gridBase:pq5.j0 / converts:[yq5.f2, ...]）：
+     * 通过 RecyclerView + ColorDrawable + CheckBox + classDefs 继承关系联合定位，不依赖混淆包名。
+     */
+    private fun findHistoryGridInParsed(d: ParsedDex): HistoryGrid? {
+        if (!d.types.contains(RECYCLER_VIEW) ||
+            !d.types.contains(COLOR_DRAWABLE) ||
+            !d.types.contains(CHECK_BOX)
+        ) {
+            return null
+        }
+        val r = d.r
+        val cdOwners = HashSet<String>()
+        for (k in 0 until d.fieldSize) {
+            val o = d.fieldOff + 8 * k
+            val owner = d.types.getOrNull(r.u2(o)) ?: continue
+            if (d.types.getOrNull(r.u2(o + 2)) == COLOR_DRAWABLE) {
+                cdOwners.add(owner)
+            }
+        }
+        if (cdOwners.isEmpty()) return null
+
+        val protoParams = d.protoParams()
+        val protoRet = d.protoRet()
+        val baseFlags = HashMap<String, Int>()
+        val mbA = HashMap<String, HashSet<String>>()
+        val mbB = HashMap<String, HashSet<String>>()
+
+        for (k in 0 until d.methodSize) {
+            val o = d.methodOff + 8 * k
+            val cls = d.types.getOrNull(r.u2(o)) ?: continue
+            val pi = r.u2(o + 2)
+            val ret = protoRet.getOrNull(pi) ?: continue
+            val params = protoParams.getOrNull(pi) ?: continue
+            val name = d.str(r.u4(o + 4))
+
+            if (cls in cdOwners) {
+                val bit = when {
+                    name == "c" && ret == "Landroid/view/View;" && params.size == 1 && params[0] == RECYCLER_VIEW -> 1
+                    name == "q" && ret == CHECK_BOX && params.size == 1 && params[0] == "Ljava/lang/Object;" -> 2
+                    name == "r" && ret == "Landroid/view/View;" && params.size == 1 && params[0] == "Ljava/lang/Object;" -> 4
+                    name == "v" && ret == "V" && params.size == 1 && params[0] == "Ljava/lang/Object;" -> 8
+                    else -> 0
+                }
+                if (bit != 0) {
+                    baseFlags[cls] = (baseFlags[cls] ?: 0) or bit
+                }
+            }
+
+            if (isShortObfuscatedClass(cls)) {
+                if (name == "a" && ret == "V" && params.size == 2 && isStorageMsgType(params[1])) {
+                    mbA.getOrPut(cls) { HashSet() }.add(params[0])
+                } else if (name == "b" && params.size == 1 && isShortObfuscatedClass(ret)) {
+                    mbB.getOrPut(cls) { HashSet() }.add(params[0])
+                }
+            }
+        }
+
+        val gridBaseDesc = baseFlags.entries.firstOrNull { it.value == 15 }?.key ?: return null
+        val helperDesc = mbA.entries.firstOrNull { (cls, ax) ->
+            val bx = mbB[cls]
+            bx != null && ax.any { it in bx }
+        }?.key ?: return null
+
+        val converts = ArrayList<String>()
+        for (k in 0 until d.classDefSize) {
+            val o = d.classDefOff + 32 * k
+            val ci = r.u4(o)
+            val si = r.u4(o + 8)
+            if (si in d.types.indices && d.types[si] == gridBaseDesc && ci in d.types.indices) {
+                converts.add(d.types[ci])
+            }
+        }
+        if (converts.isEmpty()) return null
+
+        fun toDot(desc: String): String = desc.drop(1).dropLast(1).replace('/', '.')
+        return HistoryGrid(
+            helper = toDot(helperDesc),
+            gridBase = toDot(gridBaseDesc),
+            converts = converts.map(::toDot)
+        )
+    }
 
     /**
      * 朋友圈时间线多图管理器（8.0.81 = com.tencent.mm.plugin.sns.ui.vo）：

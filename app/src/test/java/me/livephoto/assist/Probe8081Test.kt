@@ -86,12 +86,12 @@ class Probe8081Test {
 
     @Test
     fun exportInjectsValidGoogleMotionPhotoXmp() {
-        val dir = createTempDir("lp-xmp")
+        val dir = java.nio.file.Files.createTempDirectory("lp-xmp").toFile()
         try {
             val mp4 = buildFakeMp4(durationMs = 2000L, width = 1080, height = 1440)
             val videoFile = File(dir, "vid.mp4").apply { writeBytes(mp4) }
 
-            // 构造带 APP0 + Exif APP1 + 旧 MotionPhoto XMP + SOS 数据的标准 JPEG
+            // 构造带 APP0 + Exif + 旧 MotionPhoto XMP + SOS 数据的标准 JPEG
             val exifPayload = "Exif\u0000\u0000MM\u0000*".toByteArray(Charsets.ISO_8859_1)
             val oldXmpPayload = ("http://ns.adobe.com/xap/1.0/\u0000" +
                 "<x:xmpmeta><rdf:Description GCamera:MotionPhoto=\"1\" Item:Length=\"99999\"/></x:xmpmeta>").toByteArray(Charsets.UTF_8)
@@ -126,12 +126,121 @@ class Probe8081Test {
     }
 
     @Test
+    fun testCoverTimestampExtraction() {
+        LivePhotoMedia.clearCache()
+        val dir = java.nio.file.Files.createTempDirectory("lp-ts").toFile()
+        try {
+            val mp4 = buildFakeMp4(durationMs = 3000L, width = 1080, height = 1920)
+            val xmpV2 = """<x:xmpmeta><rdf:RDF><rdf:Description GCamera:MotionPhoto="1" GCamera:MotionPhotoPresentationTimestampUs="1234000"><Container:Directory><rdf:Seq><rdf:li><Container:Item Item:Mime="video/mp4" Item:Length="${mp4.size}"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>"""
+            val fV2 = File(dir, "v2.jpg").apply { writeBytes(buildJpeg(xmpV2.toByteArray(), mp4)) }
+            assertEquals(1234L, LivePhotoMedia.findCoverTimestampMs(fV2))
+
+            val xmpV1 = """<x:xmpmeta><rdf:RDF><rdf:Description GCamera:MicroVideo="1" GCamera:MicroVideoOffset="${mp4.size}" GCamera:MicroVideoPresentationTimestampUs="850000"/></rdf:RDF></x:xmpmeta>"""
+            val fV1 = File(dir, "v1.jpg").apply { writeBytes(buildJpeg(xmpV1.toByteArray(), mp4)) }
+            assertEquals(850L, LivePhotoMedia.findCoverTimestampMs(fV1))
+
+            val xmpNeg = """<x:xmpmeta><rdf:RDF><rdf:Description GCamera:MotionPhoto="1" GCamera:MotionPhotoPresentationTimestampUs="-1"><Container:Directory><rdf:Seq><rdf:li><Container:Item Item:Mime="video/mp4" Item:Length="${mp4.size}"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>"""
+            val fNeg = File(dir, "neg.jpg").apply { writeBytes(buildJpeg(xmpNeg.toByteArray(), mp4)) }
+            assertEquals(0L, LivePhotoMedia.findCoverTimestampMs(fNeg))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportPreservesUltraHdrGainMapAndMpfOffset() {
+        LivePhotoMedia.clearCache()
+        val dir = java.nio.file.Files.createTempDirectory("lp-uhdr").toFile()
+        try {
+            val mp4 = buildFakeMp4(durationMs = 2000L, width = 1080, height = 1440)
+            val videoFile = File(dir, "vid.mp4").apply { writeBytes(mp4) }
+
+            val exifPayload = "Exif\u0000\u0000MM\u0000*".toByteArray(Charsets.ISO_8859_1)
+            val mpfPayload = "MPF\u0000II*\u0000\u0008\u0000\u0000\u0000".toByteArray(Charsets.ISO_8859_1)
+            val gainMapJpeg = ByteArray(512) { idx ->
+                when (idx) {
+                    0 -> 0xFF.toByte()
+                    1 -> 0xD8.toByte()
+                    510 -> 0xFF.toByte()
+                    511 -> 0xD9.toByte()
+                    else -> 0x42
+                }
+            }
+            val oldXmpPayload = ("http://ns.adobe.com/xap/1.0/\u0000" +
+                "<x:xmpmeta><rdf:RDF><rdf:Description xmlns:hdrgm=\"http://ns.google.com/photos/1.0/hdrgainmap/\" " +
+                "hdrgm:Version=\"1.0\" GCamera:MotionPhoto=\"1\" GCamera:MotionPhotoPresentationTimestampUs=\"1234000\">" +
+                "<Container:Directory><rdf:Seq>" +
+                "<rdf:li><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"Primary\"/></rdf:li>" +
+                "<rdf:li><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"GainMap\" Item:Length=\"512\"/></rdf:li>" +
+                "<rdf:li><Container:Item Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\" Item:Length=\"88888\"/></rdf:li>" +
+                "</rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>").toByteArray(Charsets.UTF_8)
+
+            val imgOut = ByteArrayOutputStream()
+            // SOI
+            imgOut.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte()))
+            // APP0
+            imgOut.write(byteArrayOf(0xFF.toByte(), 0xE0.toByte(), 0x00, 0x04, 0x4A, 0x46))
+            // APP1 Exif
+            imgOut.write(byteArrayOf(0xFF.toByte(), 0xE1.toByte(), ((exifPayload.size + 2) ushr 8).toByte(), ((exifPayload.size + 2) and 0xFF).toByte()))
+            imgOut.write(exifPayload)
+            // APP2 MPF (comes BEFORE old MotionPhoto XMP to verify COM placeholder offset preservation!)
+            imgOut.write(byteArrayOf(0xFF.toByte(), 0xE2.toByte(), ((mpfPayload.size + 2) ushr 8).toByte(), ((mpfPayload.size + 2) and 0xFF).toByte()))
+            imgOut.write(mpfPayload)
+            // APP1 Old MotionPhoto/UltraHDR XMP (after MPF)
+            imgOut.write(byteArrayOf(0xFF.toByte(), 0xE1.toByte(), ((oldXmpPayload.size + 2) ushr 8).toByte(), ((oldXmpPayload.size + 2) and 0xFF).toByte()))
+            imgOut.write(oldXmpPayload)
+            // Primary SOS + scan data + EOI
+            imgOut.write(byteArrayOf(0xFF.toByte(), 0xDA.toByte(), 0x00, 0x04, 0x01, 0x02, 0x11, 0x22, 0xFF.toByte(), 0xD9.toByte()))
+            // Secondary GainMap JPEG (512 bytes)
+            imgOut.write(gainMapJpeg)
+            val srcBytes = imgOut.toByteArray()
+            val imgFile = File(dir, "uhdr_cover.jpg").apply { writeBytes(srcBytes) }
+
+            val srcText = String(srcBytes, Charsets.ISO_8859_1)
+            val srcMpfIdx = srcText.indexOf("MPF\u0000")
+            val srcGainMapIdx = srcBytes.size - gainMapJpeg.size
+            val expectedDist = srcGainMapIdx - srcMpfIdx
+
+            val outFile = File(dir, "exported_uhdr.jpg")
+            assertTrue(
+                LivePhotoMedia.streamConcat(
+                    imgFile,
+                    imgFile.length(),
+                    videoFile,
+                    0L,
+                    outFile,
+                    presentationTimestampUs = 1234000L
+                )
+            )
+
+            val outBytes = outFile.readBytes()
+            val outText = String(outBytes, Charsets.ISO_8859_1)
+            assertTrue("Exif should be preserved", outText.contains("Exif\u0000\u0000"))
+            assertTrue("GainMap semantic missing", outText.contains("Item:Semantic=\"GainMap\""))
+            assertTrue("GainMap length missing", outText.contains("Item:Length=\"512\""))
+            assertTrue("hdrgm:Version missing", outText.contains("hdrgm:Version=\"1.0\""))
+            assertTrue("Presentation timestamp missing", outText.contains("GCamera:MotionPhotoPresentationTimestampUs=\"1234000\""))
+            assertFalse("Stale video length should be gone", outText.contains("Item:Length=\"88888\""))
+            assertTrue("Exact MP4 Item:Length missing", outText.contains("Item:Length=\"${mp4.size}\""))
+            assertEquals(outFile.length() - mp4.size, LivePhotoMedia.findVideoOffset(outFile))
+
+            val outMpfIdx = outText.indexOf("MPF\u0000")
+            val outGainMapIdx = outBytes.size - mp4.size - gainMapJpeg.size
+            assertEquals("MPF-to-GainMap byte distance must be preserved", expectedDist, outGainMapIdx - outMpfIdx)
+            assertTrue("New XMP must be written before MPF", outText.indexOf("Item:Semantic=\"GainMap\"") < outMpfIdx)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun probeUiAndAutoPlayClassesOn8081Dexes() {
         val dexDir = File("/tmp/wx/dex")
         if (!dexDir.isDirectory) return
         var snsLineMgr: String? = null
         val liveLayers = LinkedHashSet<String>()
         var pickerLayer: String? = null
+        var historyGrid: DexProbe.HistoryGrid? = null
         dexDir.listFiles { _, name -> name.startsWith("classes") && name.endsWith(".dex") }
             ?.sortedBy { it.name }
             ?.forEach { f ->
@@ -139,11 +248,15 @@ class Probe8081Test {
                 if (snsLineMgr == null) snsLineMgr = DexProbe.findSnsLineMgrInDex(bytes)
                 if (liveLayers.size < 2) liveLayers.addAll(DexProbe.findLiveLayersInDex(bytes))
                 if (pickerLayer == null) pickerLayer = DexProbe.findPickerPreviewLayerInDex(bytes)
+                if (historyGrid == null) historyGrid = DexProbe.findHistoryGridInDex(bytes)
             }
         assertEquals("com.tencent.mm.plugin.sns.ui.vo", snsLineMgr)
         assertTrue("Expected aw5.m0 in $liveLayers", liveLayers.contains("aw5.m0"))
         assertTrue("Expected sq5.e2 in $liveLayers", liveLayers.contains("sq5.e2"))
         assertEquals("v14.y", pickerLayer)
+        assertEquals("o61.mb", historyGrid?.helper)
+        assertEquals("pq5.j0", historyGrid?.gridBase)
+        assertTrue("Expected yq5.f2 in ${historyGrid?.converts}", historyGrid?.converts?.contains("yq5.f2") == true)
     }
 
     private fun buildJpeg(xmp: ByteArray, trailer: ByteArray): ByteArray {

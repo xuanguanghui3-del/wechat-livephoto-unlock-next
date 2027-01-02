@@ -31,7 +31,13 @@ internal object LivePhotoMedia {
 
     data class VideoMeta(val durationMs: Long, val width: Int, val height: Int)
 
-    private data class CacheEntry(val isLive: Boolean, val videoOffset: Long)
+    private data class CacheEntry(
+        val isLive: Boolean,
+        val videoOffset: Long,
+        val presentationTimestampUs: Long = -1L
+    )
+
+    private data class ProbeResult(val offset: Long, val presentationTimestampUs: Long = -1L)
 
     private val cache = object : LinkedHashMap<String, CacheEntry>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
@@ -46,31 +52,30 @@ internal object LivePhotoMedia {
     fun isMotionPhotoFile(path: String): Boolean {
         if (path.isEmpty() || isNonMotionExtension(path)) return false
         val f = File(path)
-        if (!f.isFile) return false
-        val len = f.length()
-        if (len < 64L) return false
-        val key = "$path|$len|${f.lastModified()}"
-        synchronized(cache) {
-            cache[key]?.let { return it.isLive }
-        }
-        val offset = probeVideoOffset(f, len)
-        val entry = CacheEntry(offset > 0L, offset)
-        synchronized(cache) { cache[key] = entry }
-        return entry.isLive
+        return getOrProbe(f).isLive
     }
 
     /** 获取内嵌 MP4 起始偏移（> 0 有效，-1 表示未找到）；优先命中缓存 */
-    fun findVideoOffset(f: File): Long {
-        if (!f.isFile) return -1L
+    fun findVideoOffset(f: File): Long = getOrProbe(f).videoOffset
+
+    /** 获取 XMP 中记录的真实封面帧时间戳（ms），无有效值时返回 0 */
+    fun findCoverTimestampMs(f: File): Long {
+        val tsUs = getOrProbe(f).presentationTimestampUs
+        return if (tsUs > 0L) tsUs / 1000L else 0L
+    }
+
+    private fun getOrProbe(f: File): CacheEntry {
+        if (!f.isFile) return CacheEntry(false, -1L, -1L)
         val len = f.length()
-        if (len < 64L) return -1L
+        if (len < 64L) return CacheEntry(false, -1L, -1L)
         val key = "${f.absolutePath}|$len|${f.lastModified()}"
         synchronized(cache) {
-            cache[key]?.let { return it.videoOffset }
+            cache[key]?.let { return it }
         }
-        val offset = probeVideoOffset(f, len)
-        synchronized(cache) { cache[key] = CacheEntry(offset > 0L, offset) }
-        return offset
+        val res = probeMotionInfo(f, len)
+        val entry = CacheEntry(res.offset > 0L, res.offset, res.presentationTimestampUs)
+        synchronized(cache) { cache[key] = entry }
+        return entry
     }
 
     private fun isNonMotionExtension(path: String): Boolean {
@@ -82,7 +87,7 @@ internal object LivePhotoMedia {
         }
     }
 
-    private fun probeVideoOffset(f: File, len: Long): Long {
+    private fun probeMotionInfo(f: File, len: Long): ProbeResult {
         return try {
             RandomAccessFile(f, "r").use { raf ->
                 val headLen = minOf(len, HEAD_WINDOW.toLong()).toInt()
@@ -97,7 +102,7 @@ internal object LivePhotoMedia {
                 if (xmpInfo.videoLength > 0L && xmpInfo.videoLength < len) {
                     val approx = len - xmpInfo.videoLength
                     val verified = verifyFtypNear(raf, len, approx)
-                    if (verified > 0L) return verified
+                    if (verified > 0L) return ProbeResult(verified, xmpInfo.presentationTimestampUs)
                 }
 
                 // 2. 普通 JPEG 快判：无 XMP 实况标记且文件末尾为 FF D9（JPEG EOI）→ 不可能追加 MP4
@@ -110,25 +115,29 @@ internal object LivePhotoMedia {
                         raf.readFully(tailCheck)
                         endsWithJpegEoi(tailCheck, 16)
                     }
-                    if (endsWithEoi) return -1L
+                    if (endsWithEoi) return ProbeResult(-1L, -1L)
                 }
 
                 // 3. 分块逆向扫描尾部 ftyp（不一次性分配 12MB 数组；有 XMP 确认时放宽扫描上限支持超大实况图）
                 val limit = if (xmpInfo.hasPositiveFlag) minOf(len, XMP_TAIL_LIMIT) else minOf(len, DEFAULT_TAIL_LIMIT)
-                scanFtypReverseChunked(raf, len, limit)
+                ProbeResult(scanFtypReverseChunked(raf, len, limit), xmpInfo.presentationTimestampUs)
             }
         } catch (_: Throwable) {
-            -1L
+            ProbeResult(-1L, -1L)
         }
     }
 
-    internal data class XmpHint(val hasPositiveFlag: Boolean, val videoLength: Long)
+    internal data class XmpHint(
+        val hasPositiveFlag: Boolean,
+        val videoLength: Long,
+        val presentationTimestampUs: Long = -1L
+    )
 
-    /** 在头部字节中查找 XMP MotionPhoto/MicroVideo 标记与内嵌视频长度 */
+    /** 在头部字节中查找 XMP MotionPhoto/MicroVideo 标记、内嵌视频长度与封面时间戳 */
     internal fun parseXmpMotionHint(head: ByteArray): XmpHint {
         val xmpStart = indexOfAscii(head, "<x:xmpmeta", 0)
             .let { if (it >= 0) it else indexOfAscii(head, "<rdf:RDF", 0) }
-        if (xmpStart < 0) return XmpHint(false, -1L)
+        if (xmpStart < 0) return XmpHint(false, -1L, -1L)
         val xmpEnd = indexOfAscii(head, "</x:xmpmeta>", xmpStart)
             .let { if (it >= 0) minOf(head.size, it + 12) else head.size }
         val xmp = String(head, xmpStart, xmpEnd - xmpStart, Charsets.ISO_8859_1)
@@ -143,7 +152,9 @@ internal object LivePhotoMedia {
         if (videoLen <= 0L) {
             videoLen = extractMotionPhotoV2VideoLength(xmp)
         }
-        return XmpHint(hasPositive || videoLen > 0L, videoLen)
+        val tsUs = extractTimestampUs(xmp, "MotionPhotoPresentationTimestampUs")
+            .let { if (it >= 0L) it else extractTimestampUs(xmp, "MicroVideoPresentationTimestampUs") }
+        return XmpHint(hasPositive || videoLen > 0L, videoLen, tsUs)
     }
 
     private fun containsFlagOne(xmp: String, name: String): Boolean {
@@ -178,6 +189,24 @@ internal object LivePhotoMedia {
             p++
         }
         return if (digits > 0 && value > 64L) value else -1L
+    }
+
+    internal fun extractTimestampUs(xmp: String, attrName: String): Long {
+        val idx = xmp.indexOf(attrName)
+        if (idx < 0) return -1L
+        var p = idx + attrName.length
+        while (p < xmp.length && (xmp[p] == '=' || xmp[p] == '"' || xmp[p] == '\'' || xmp[p] == '>' || xmp[p] == ' ')) {
+            p++
+        }
+        if (p < xmp.length && xmp[p] == '-') return -1L
+        var value = 0L
+        var digits = 0
+        while (p < xmp.length && xmp[p] in '0'..'9') {
+            value = value * 10 + (xmp[p] - '0')
+            digits++
+            p++
+        }
+        return if (digits > 0) value else -1L
     }
 
     private fun extractMotionPhotoV2VideoLength(xmp: String): Long {
@@ -312,8 +341,85 @@ internal object LivePhotoMedia {
 
     private val XMP_APP1_PREFIX = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
 
-    /** 构建标准 Google Motion Photo 1.0 的 APP1 XMP 段（供 Google 相册及各系统相册原生识别播放） */
-    internal fun buildMotionPhotoXmpSegment(videoLength: Long): ByteArray {
+    internal data class GainMapInfo(
+        val length: Long,
+        val padding: Long = 0L,
+        val primaryPadding: Long = 0L,
+        val hdrgmVersion: String? = null
+    )
+
+    internal fun extractGainMapInfo(xmp: String): GainMapInfo? {
+        var searchPos = 0
+        var gainMapLen = -1L
+        var gainMapPad = 0L
+        while (true) {
+            val gmIdx = xmp.indexOf("GainMap", searchPos)
+            if (gmIdx < 0) break
+            val tagStart = xmp.lastIndexOf('<', gmIdx).coerceAtLeast(0)
+            val tagEnd = xmp.indexOf('>', gmIdx).let { if (it >= 0) it else xmp.length }
+            val tag = xmp.substring(tagStart, tagEnd)
+            var len = extractNumericAttr(tag, "Length")
+            var scope = tag
+            if (len <= 0L) {
+                val liStart = xmp.lastIndexOf("<rdf:li", gmIdx).coerceAtLeast(0)
+                val liEnd = xmp.indexOf("</rdf:li>", gmIdx).let { if (it >= 0) it else minOf(xmp.length, gmIdx + 300) }
+                scope = xmp.substring(liStart, liEnd)
+                len = extractNumericAttr(scope, "Length")
+            }
+            if (len > 0L) {
+                gainMapLen = len
+                gainMapPad = extractTimestampUs(scope, "Padding").coerceAtLeast(0L)
+                break
+            }
+            searchPos = gmIdx + 7
+        }
+        if (gainMapLen <= 0L) return null
+
+        var primaryPad = 0L
+        val pIdx = xmp.indexOf("Primary")
+        if (pIdx >= 0) {
+            val tagStart = xmp.lastIndexOf('<', pIdx).coerceAtLeast(0)
+            val tagEnd = xmp.indexOf('>', pIdx).let { if (it >= 0) it else xmp.length }
+            val tag = xmp.substring(tagStart, tagEnd)
+            val scope = if (tag.contains("Padding")) tag else {
+                val liStart = xmp.lastIndexOf("<rdf:li", pIdx).coerceAtLeast(0)
+                val liEnd = xmp.indexOf("</rdf:li>", pIdx).let { if (it >= 0) it else minOf(xmp.length, pIdx + 300) }
+                xmp.substring(liStart, liEnd)
+            }
+            primaryPad = extractTimestampUs(scope, "Padding").coerceAtLeast(0L)
+        }
+
+        val hdrgmVer = run {
+            val vIdx = xmp.indexOf("hdrgm:Version")
+            if (vIdx < 0) null else {
+                var p = vIdx + "hdrgm:Version".length
+                while (p < xmp.length && (xmp[p] == '=' || xmp[p] == '"' || xmp[p] == '\'' || xmp[p] == '>' || xmp[p] == ' ')) {
+                    p++
+                }
+                val start = p
+                while (p < xmp.length && xmp[p] != '"' && xmp[p] != '\'' && xmp[p] != '<' && xmp[p] != ' ' && xmp[p] != '>' && xmp[p] != '/') {
+                    p++
+                }
+                xmp.substring(start, p).takeIf { it.isNotEmpty() }
+            }
+        }
+        return GainMapInfo(gainMapLen, gainMapPad, primaryPad, hdrgmVer)
+    }
+
+    /** 构建标准 Google Motion Photo 1.0 的 APP1 XMP 段（可选保留 Ultra HDR GainMap 与真实封面时间戳） */
+    internal fun buildMotionPhotoXmpSegment(
+        videoLength: Long,
+        presentationTimestampUs: Long = -1L,
+        gainMap: GainMapInfo? = null
+    ): ByteArray {
+        val hdrgmNs = if (gainMap != null) " xmlns:hdrgm=\"http://ns.google.com/photos/1.0/hdrgainmap/\"" else ""
+        val hdrgmVer = if (gainMap?.hdrgmVersion != null) " hdrgm:Version=\"${gainMap.hdrgmVersion}\"" else ""
+        val primaryPadAttr = if (gainMap != null && gainMap.primaryPadding > 0L) " Item:Padding=\"${gainMap.primaryPadding}\"" else ""
+        val gainMapItem = if (gainMap != null) {
+            val gmPadAttr = if (gainMap.padding > 0L) " Item:Padding=\"${gainMap.padding}\"" else ""
+            "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"GainMap\" Item:Length=\"${gainMap.length}\"$gmPadAttr/></rdf:li>"
+        } else ""
+
         val xmp = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>" +
             "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 5.1.0-jc003\">" +
             "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">" +
@@ -321,11 +427,13 @@ internal object LivePhotoMedia {
             " xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\"" +
             " xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"" +
             " xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"" +
+            hdrgmNs + hdrgmVer +
             " GCamera:MotionPhoto=\"1\"" +
             " GCamera:MotionPhotoVersion=\"1\"" +
-            " GCamera:MotionPhotoPresentationTimestampUs=\"-1\">" +
+            " GCamera:MotionPhotoPresentationTimestampUs=\"$presentationTimestampUs\">" +
             "<Container:Directory><rdf:Seq>" +
-            "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"Primary\"/></rdf:li>" +
+            "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"Primary\"$primaryPadAttr/></rdf:li>" +
+            gainMapItem +
             "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\" Item:Length=\"$videoLength\" Item:Padding=\"0\"/></rdf:li>" +
             "</rdf:Seq></Container:Directory>" +
             "</rdf:Description></rdf:RDF></x:xmpmeta>" +
@@ -342,25 +450,83 @@ internal object LivePhotoMedia {
         return out
     }
 
-    /** 流式拼接 imgFile[0..imgLen)（注入标准 Google Motion Photo XMP）+ videoFile 到 dst，用于 exportLivePhoto */
-    fun streamConcat(imgFile: File, imgLen: Long, videoFile: File, videoOffset: Long, dst: File): Boolean {
+    /** 流式拼接 imgFile[0..imgLen)（注入标准 Google Motion Photo XMP，兼容 Ultra HDR GainMap & APP2 MPF 偏移）+ videoFile 到 dst */
+    fun streamConcat(
+        imgFile: File,
+        imgLen: Long,
+        videoFile: File,
+        videoOffset: Long,
+        dst: File,
+        presentationTimestampUs: Long = -1L
+    ): Boolean {
         if (!imgFile.isFile || !videoFile.isFile || imgLen <= 2L) return false
         val videoLen = videoFile.length() - videoOffset
         if (videoLen <= 0L) return false
         return try {
             dst.parentFile?.mkdirs()
             val buf = ByteArray(COPY_BUF_SIZE)
-            val xmpSeg = buildMotionPhotoXmpSegment(videoLen)
             FileOutputStream(dst).use { fos ->
                 RandomAccessFile(imgFile, "r").use { raf ->
                     // 校验 JPEG SOI (FF D8)
                     val soi = ByteArray(2)
                     raf.readFully(soi)
+                    val isJpeg = soi[0] == 0xFF.toByte() && soi[1] == 0xD8.toByte()
+
+                    // 只读预扫 JPEG 头部 XMP：提取 Ultra HDR GainMap 信息与原封面时间戳
+                    var detectedGainMap: GainMapInfo? = null
+                    var detectedTsUs = -1L
+                    if (isJpeg) {
+                        var scanPos = 2L
+                        while (scanPos + 4L <= imgLen) {
+                            raf.seek(scanPos)
+                            if (raf.read() != 0xFF) break
+                            var marker = raf.read()
+                            while (marker == 0xFF && scanPos + 2L < imgLen) {
+                                scanPos++
+                                marker = raf.read()
+                            }
+                            if (marker == -1 || marker == 0xDA || marker == 0xD9 || marker == 0x00 || marker == 0x01 || marker in 0xD0..0xD7) {
+                                break
+                            }
+                            val lenHi = raf.read()
+                            val lenLo = raf.read()
+                            if (lenHi == -1 || lenLo == -1) break
+                            val segLen = (lenHi shl 8) or lenLo
+                            val totalSeg = 2L + segLen.toLong()
+                            if (segLen < 2 || scanPos + totalSeg > imgLen) break
+                            if (marker == 0xE1 && segLen > 2 + XMP_APP1_PREFIX.size) {
+                                val probeLen = minOf(segLen - 2, HEAD_WINDOW)
+                                val probe = ByteArray(probeLen)
+                                raf.readFully(probe)
+                                if (startsWithBytes(probe, XMP_APP1_PREFIX)) {
+                                    val xmpStr = String(probe, XMP_APP1_PREFIX.size, probeLen - XMP_APP1_PREFIX.size, Charsets.UTF_8)
+                                    if (detectedGainMap == null) {
+                                        val gm = extractGainMapInfo(xmpStr)
+                                        if (gm != null && gm.length < imgLen) {
+                                            detectedGainMap = gm
+                                        }
+                                    }
+                                    if (detectedTsUs < 0L) {
+                                        val ts = extractTimestampUs(xmpStr, "MotionPhotoPresentationTimestampUs")
+                                            .let { if (it >= 0L) it else extractTimestampUs(xmpStr, "MicroVideoPresentationTimestampUs") }
+                                        if (ts >= 0L) detectedTsUs = ts
+                                    }
+                                }
+                            }
+                            scanPos += totalSeg
+                        }
+                    }
+
+                    val effectiveTsUs = if (presentationTimestampUs >= 0L) presentationTimestampUs else detectedTsUs
+                    val xmpSeg = buildMotionPhotoXmpSegment(videoLen, effectiveTsUs, detectedGainMap)
+
                     fos.write(soi)
                     var pos = 2L
                     var xmpWritten = false
-                    if (soi[0] == 0xFF.toByte() && soi[1] == 0xD8.toByte()) {
-                        // 遍历 JPEG 头部段：保留 APP0/Exif，剥离旧的 MotionPhoto/MicroVideo XMP，并注入精确长度的新 XMP
+                    var seenApp2Mpf = false
+                    if (isJpeg) {
+                        // 遍历 JPEG 头部段：保留 APP0/Exif；新 XMP 始终写在 APP2 MPF 之前；
+                        // 若 APP2 MPF 之后出现旧 MotionPhoto XMP，用等长 COM 段原地占位，确保 MPF 相对偏移不变。
                         while (pos + 4L <= imgLen) {
                             raf.seek(pos)
                             val b0 = raf.read()
@@ -383,8 +549,9 @@ internal object LivePhotoMedia {
                             val isApp0 = marker == 0xE0
                             var isOldMotionXmp = false
                             var isExif = false
+                            var isMpf = false
                             if (marker == 0xE1 && segLen > 8) {
-                                val probeLen = minOf(segLen - 2, 4096)
+                                val probeLen = minOf(segLen - 2, 16384)
                                 val probe = ByteArray(probeLen)
                                 raf.readFully(probe)
                                 if (probeLen >= 6 && probe[0] == 'E'.code.toByte() && probe[1] == 'x'.code.toByte() &&
@@ -392,21 +559,39 @@ internal object LivePhotoMedia {
                                     probe[4] == 0.toByte() && probe[5] == 0.toByte()
                                 ) {
                                     isExif = true
-                                } else if (probeLen >= XMP_APP1_PREFIX.size &&
-                                    probe.copyOfRange(0, XMP_APP1_PREFIX.size).contentEquals(XMP_APP1_PREFIX)
-                                ) {
+                                } else if (startsWithBytes(probe, XMP_APP1_PREFIX)) {
                                     val xmlStr = String(probe, XMP_APP1_PREFIX.size, probeLen - XMP_APP1_PREFIX.size, Charsets.UTF_8)
                                     if (xmlStr.contains("MotionPhoto") || xmlStr.contains("MicroVideo") || xmlStr.contains("Container:Directory")) {
                                         isOldMotionXmp = true
                                     }
                                 }
+                            } else if (marker == 0xE2 && segLen >= 6) {
+                                val mpfSig = ByteArray(4)
+                                raf.readFully(mpfSig)
+                                isMpf = mpfSig[0] == 'M'.code.toByte() && mpfSig[1] == 'P'.code.toByte() &&
+                                    mpfSig[2] == 'F'.code.toByte() && mpfSig[3] == 0.toByte()
                             }
 
                             if (!isApp0 && !isExif && !xmpWritten) {
                                 fos.write(xmpSeg)
                                 xmpWritten = true
                             }
-                            if (!isOldMotionXmp) {
+                            if (isOldMotionXmp) {
+                                if (seenApp2Mpf) {
+                                    // 等长 COM 填充以维持 APP2 MPF 到 GainMap 的相对偏移
+                                    fos.write(0xFF)
+                                    fos.write(0xFE)
+                                    fos.write((segLen ushr 8) and 0xFF)
+                                    fos.write(segLen and 0xFF)
+                                    var remPad = segLen - 2
+                                    val spaces = ByteArray(minOf(remPad, 4096)) { 0x20.toByte() }
+                                    while (remPad > 0) {
+                                        val chunk = minOf(remPad, spaces.size)
+                                        fos.write(spaces, 0, chunk)
+                                        remPad -= chunk
+                                    }
+                                }
+                            } else {
                                 raf.seek(pos)
                                 var remSeg = totalSeg
                                 while (remSeg > 0L) {
@@ -416,6 +601,7 @@ internal object LivePhotoMedia {
                                     remSeg -= n
                                 }
                             }
+                            if (isMpf) seenApp2Mpf = true
                             pos += totalSeg
                         }
                         if (!xmpWritten) {
@@ -446,6 +632,14 @@ internal object LivePhotoMedia {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun startsWithBytes(data: ByteArray, prefix: ByteArray): Boolean {
+        if (data.size < prefix.size) return false
+        for (i in prefix.indices) {
+            if (data[i] != prefix[i]) return false
+        }
+        return true
     }
 
     fun isJpegFile(f: File): Boolean {
